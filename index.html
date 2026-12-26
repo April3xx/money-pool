@@ -408,6 +408,14 @@ function loansOf(pid, upto){
   state.loanAdj.forEach(a => { if(a.personId === pid && (!upto || a.date <= upto)) add(a.name, a.amount); });
   return [...m].map(([name, amount]) => ({ name, amount:cents(amount) })).filter(x => x.amount !== 0);
 }
+// One month of each loan: owed at the start, lent, repaid, set by hand, and still owed.
+function loanMonth(pid, ym){
+  const m = new Map(), start = ym + "-01", end = ym + "-31";
+  const at = (name, date, key, v) => { if(date > end) return; const o = m.get(name) || { name, open:0, lent:0, repaid:0, adj:0 }; o[date < start ? "open" : key] += date < start && key === "repaid" ? -v : v; m.set(name, o); };
+  state.txns.forEach(t => { if(t.personId === pid && t.loan) at(t.loan.name, t.date, t.type === "out" ? "lent" : "repaid", t.loan.amount); });
+  state.loanAdj.forEach(a => { if(a.personId === pid) at(a.name, a.date, "adj", a.amount); });
+  return [...m.values()].map(o => ({ name:o.name, open:cents(o.open), lent:cents(o.lent), repaid:cents(o.repaid), adj:cents(o.adj), close:cents(o.open + o.lent - o.repaid + o.adj) })).filter(o => o.open || o.lent || o.repaid || o.adj);
+}
 const owedTo = pid => loansOf(pid).reduce((s,l) => s + l.amount, 0);
 const borrowers = () => [...new Set([...state.txns.filter(t => t.loan).map(t => t.loan.name), ...state.loanAdj.map(a => a.name)])];
 
@@ -553,7 +561,7 @@ function reportData(r, ym){
   const end = ym + "-31", start = ym + "-01", seen = new Set(r.potIds);
   return state.people.filter(p => seen.has(p.id)).map(p => {
     const tx = personTxns(p.id), sum = l => l.reduce((s,t) => s + signed(t), 0);
-    return { name:p.name, open:sum(tx.filter(t => t.date < start)), close:sum(tx.filter(t => t.date <= end)), loans:loansOf(p.id, end).filter(l => l.amount > 0),
+    return { name:p.name, open:sum(tx.filter(t => t.date < start)), close:sum(tx.filter(t => t.date <= end)), loans:loanMonth(p.id, ym),
       rows:tx.filter(t => t.date >= start && t.date <= end).map(t => { const w = twin(t), o = w && seen.has(w.personId) ? potName(w.personId) : "", isIn = t.type === "in";
         const what = t.system ? "Interest" : w ? (isIn ? "Moved in" : "Moved out") + (o ? (isIn ? " from " : " to ") + o : "") : t.loan ? loanPlain(t) : isIn ? "Deposit" : "Withdrawal";
         return { date:day(t.date), what, note:!r.hideNotes && !t.system ? t.note || "" : "", amt:(isIn ? "+" : "−") + fmt(t.amount), isIn }; }) };
@@ -585,14 +593,24 @@ function paintReport(){
         font(400,14); text(t.date, P, y, DIM); font(400,15); const x = P + 58, max = W - P - x - aw - 12;
         wrap(t.what, max).forEach((l,i) => { if(i) y += 19; text(l, x, y, INK); });
         if(t.note){ font(400,14); wrap(t.note, W - P - x).forEach(l => { y += 19; text(l, x, y, DIM); }); } y += 9; });
-      p.loans.forEach(l => { rule(y); y += 22; font(600,15); const aw = ctx.measureText(fmt(l.amount)).width; text(fmt(l.amount), W - P, y, "#A34700", true); font(400,15); wrap("Owed back by " + l.name, W - 2*P - aw - 12).forEach((s,i) => { if(i) y += 19; text(s, P, y, "#A34700"); }); y += 9; });
+      p.loans.forEach(l => {
+        rule(y); y += 22; const moved = l.lent || l.repaid || l.adj, AMB = "#A34700";
+        const end = l.close > 0 ? ["Still owed", fmt(l.close), AMB] : l.close < 0 ? ["Overpaid", fmt(-l.close), INK] : ["Paid off", fmt(0), "#1B7A36"];
+        font(600,15); const aw = moved ? 0 : ctx.measureText(end[1]).width + 12; if(!moved) text(end[1], W - P, y, end[2], true);
+        wrap(moved ? "Loan to " + l.name : end[0] + " by " + l.name, W - 2*P - aw).forEach((q,n) => { if(n) y += 19; text(q, P, y, moved ? INK : end[2]); });
+        if(moved){ [["Owed at the start", l.open, fmt(l.open)], ["Lent this month", l.lent, "+" + fmt(l.lent)], ["Repaid this month", l.repaid, "−" + fmt(l.repaid)], [l.adj > 0 ? "Earlier loans added" : "Correction", l.adj, (l.adj > 0 ? "+" : "−") + fmt(Math.abs(l.adj))]].forEach(([q,v,a]) => { if(!v) return; font(400,14); y += 20; text(q, P, y, DIM); text(a, W - P, y, DIM, true); });
+          font(600,15); y += 22; text(end[0], P, y, end[2]); text(end[1], W - P, y, end[2], true); }
+        y += 9; });
     });
     if(pots.length > 1){ y += 12; rule(y, "#111114"); y += 27; font(700,17); text("Total", P, y, INK); text(cur0(pots.reduce((s,p) => s + p.close, 0)), W - P, y, INK, true); }
+    const owing = pots.flatMap(p => p.loans).filter(l => l.close > 0);
+    if(owing.length > 1){ y += 24; font(600,15); text("Total still owed", P, y, "#A34700"); text(cur0(owing.reduce((a,l) => a + l.close, 0)), W - P, y, "#A34700", true); }
+    if(owing.length){ y += 24; font(400,13); wrap("Money still owed is not counted in the balances.", W - 2*P).forEach((q,n) => { if(n) y += 17; text(q, P, y, DIM); }); }
     return y + 26;
   };
   const H = Math.ceil(draw(false)), k = Math.min(3, Math.sqrt(16e6 / (W * H)));
   cv.width = Math.round(W * k); cv.height = Math.round(H * k); ctx.setTransform(k,0,0,k,0,0); ctx.fillStyle = "#fff"; ctx.fillRect(0,0,W,H); draw(true);
-  cv.setAttribute("aria-label", `Report for ${r.name}, ${monthLong(ui.month)}. ` + pots.map(p => `${p.name} ${fmt(p.close)}`).join(", "));
+  cv.setAttribute("aria-label", `Report for ${r.name}, ${monthLong(ui.month)}. ` + pots.map(p => `${p.name} ${fmt(p.close)}` + p.loans.map(l => `, ${l.name} still owes ${fmt(l.close)}`).join("")).join(", "));
   reportBlob = null; cv.toBlob(b => { reportBlob = b; }, "image/png");
 }
 const cur0 = n => (cents(n) < 0 ? "−" : "") + state.settings.currency + fmt(Math.abs(n));
