@@ -1,5 +1,5 @@
 // Interest Split — offline service worker
-const CACHE = 'interest-split-v1';
+const CACHE = 'interest-split-v2';
 const ASSETS = [
   './', './index.html', './manifest.webmanifest',
   './apple-touch-icon.png', './icon-512.png'
